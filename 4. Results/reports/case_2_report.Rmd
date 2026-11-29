@@ -1,0 +1,353 @@
+---
+title: "Case 2 Results Report"
+author: "Boaz Rosenberg"
+date: "`r Sys.Date()`"
+output: 
+    rmdformats::material:
+       self_contained: true
+       thumbnail: false
+       lightbox: true
+       gallery: true
+       fig_width: 10
+       fig_caption: yes
+---
+
+```{r setup, include=FALSE}
+{
+proj_dir = if (dir.exists("1. Data Simulation")) getwd() else normalizePath(file.path(getwd(), "..", ".."))
+
+fig_path = paste0(normalizePath(file.path(proj_dir, "4. Results", "Figures", "Case 2"), winslash = "/"), "/")
+dir.create(fig_path, recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_knit$set(root.dir = proj_dir)
+knitr::opts_chunk$set(warning = FALSE, echo = FALSE, fig.path = fig_path, dpi = 400)
+
+library(tidyverse)
+library(ggplot2)
+library(ks)
+library(plotly)
+library(DT)
+library(readr)
+library(rstan)
+library(bayesplot)
+library(tibble)
+library(knitr)
+library(HDInterval)
+library(viridisLite)
+} # Setups
+
+{
+fit_dir  = file.path(proj_dir, "2. Model Fitting", "Fit Models")
+data_dir = file.path(proj_dir, "1. Data Simulation", "Simulated Data")
+RDS_dir  = file.path(proj_dir, "3. PPC", "RDS files")
+} # Directories
+
+{
+custom_theme = theme_bw(base_size = 14) +
+  theme(
+    panel.border       = element_rect(color = "black", fill = NA, size = 1),
+    panel.background   = element_rect(fill = "white", color = NA),
+    panel.grid.minor   = element_blank(),
+    legend.position    = "none",
+    axis.title         = element_text(face = "bold"),
+    axis.text          = element_text(color = "black")
+  )
+} # Custom Theme
+
+{
+param_colors = c(
+  lr        = "#2772ab",
+  lr_pos    = "#7eb4e0",
+  lr_neg    = "#0f446e",
+  inv_temp  = "#CC79A7",
+  inv_temp2 = "#953280",
+  bias      = "#69995D"
+)
+
+model_colors = c(
+  "Constant LR"    = "#D55E00",
+  "Asymmetric LR"  = "#009E73",
+  "Diminishing LR" = "#762A83",
+  "Random"         = "grey70"
+)
+} # Colors
+
+{
+extract_hyper_param = function(fit, index) {
+  mu_samples    = rstan::extract(fit, pars = "mu", permuted = TRUE)[[1]]
+  sigma_samples = rstan::extract(fit, pars = "sigma", permuted = TRUE)[[1]]
+  data.frame(
+    draw  = 1:length(mu_samples[, index]),
+    mu    = mu_samples[, index],
+    sigma = sigma_samples[, index]
+  )
+}
+
+logit = function(p) {
+  if (any(p <= 0 | p >= 1)) warning("p should be in (0,1)")
+  log(p / (1 - p))
+}
+
+inv_logit = function(x) {
+  1 / (1 + exp(-x))
+}
+
+plot_hdi = function(draw_vec, hdi, param_name, xlim = NULL) {
+  y_scale = max(density(draw_vec)$y)
+  df = data.frame(x = draw_vec)
+
+  ggplot() +
+    geom_density(data = df, aes(x = x), fill = param_colors[param_name], alpha = 0.5, col = NA) +
+    annotate("text", x = mean(draw_vec), y = y_scale / 15, label = "95% HDI") +
+    geom_errorbarh(aes(xmin = hdi[1], xmax = hdi[2], y = 0),
+                   height = y_scale * 0.05, linewidth = 1) +
+    labs(x = param_name, y = "Density") +
+    coord_cartesian(xlim = xlim) +
+    custom_theme
+}
+
+plot_hdi_double = function(draw_vec_1, hdi_1, param_name_1,
+                           draw_vec_2, hdi_2, param_name_2,
+                           x_axis_label, xlim = NULL) {
+  y_scale = max(max(density(draw_vec_1)$y), max(density(draw_vec_2)$y))
+  df = data.frame(x1 = draw_vec_1, x2 = draw_vec_2)
+
+  ggplot() +
+    geom_density(data = df, aes(x = x1), fill = param_colors[param_name_1], alpha = 0.5, col = NA) +
+    geom_density(data = df, aes(x = x2), fill = param_colors[param_name_2], alpha = 0.5, col = NA) +
+    geom_errorbarh(aes(xmin = hdi_1[1], xmax = hdi_1[2], y = 0),
+                   height = y_scale * 0.05, linewidth = 1) +
+    geom_errorbarh(aes(xmin = hdi_2[1], xmax = hdi_2[2], y = 0),
+                   height = y_scale * 0.05, linewidth = 1) +
+    annotate("text", x = mean(draw_vec_1), y = y_scale / 15, label = "95% HDI") +
+    annotate("text", x = mean(draw_vec_2), y = y_scale / 15, label = "95% HDI") +
+    labs(x = x_axis_label, y = "Density") +
+    coord_cartesian(xlim = xlim) +
+    custom_theme
+}
+
+summarize_models = function(fit_list, rhat_thresh = 1.01) {
+  imap(fit_list, function(fit, model_name) {
+    summ        = summary(fit)$summary
+    rhat_vals   = summ[, "Rhat"]
+    ess_vals    = summ[, "n_eff"]
+    sampler     = get_sampler_params(fit, inc_warmup = FALSE)
+    n_iter      = sum(sapply(sampler, nrow))
+    n_div       = sum(sapply(sampler, function(x) sum(x[, "divergent__"])))
+    n_treedepth = sum(sapply(sampler, function(x) {
+      max_td = max(x[, "treedepth__"])
+      sum(x[, "treedepth__"] == max_td)
+    }))
+    tibble(
+      Metric = c("Rhat (max)", "ESS (min)", "ESS (median)", "Divergences",
+                 "Divergence rate (%)", "Treedepth hits", "% Rhat > 1.01"),
+      !!model_name := c(
+        max(rhat_vals, na.rm = TRUE),
+        min(ess_vals,  na.rm = TRUE),
+        median(ess_vals, na.rm = TRUE),
+        n_div,
+        (n_div / n_iter) * 100,
+        n_treedepth,
+        mean(rhat_vals > rhat_thresh, na.rm = TRUE) * 100
+      )
+    )
+  }) %>%
+    reduce(full_join, by = "Metric")
+}
+} # Helper functions
+
+{
+Case_2_data  = read_csv(file.path(data_dir, "Case_2.csv"))
+Case_2_const = readRDS(file.path(fit_dir, "Case_2_const.rds"))
+Case_2_asymm = readRDS(file.path(fit_dir, "Case_2_asymm.rds"))
+Case_2_true  = readRDS(file.path(fit_dir, "Case_2_true.rds"))
+} # Load fits
+
+{
+Case_2_const_lr       = extract_hyper_param(Case_2_const, 1) %>% mutate(lr       = inv_logit(mu))
+Case_2_const_inv_temp = extract_hyper_param(Case_2_const, 2) %>% mutate(inv_temp = exp(mu))
+
+Case_2_asymm_lr_pos   = extract_hyper_param(Case_2_asymm, 1) %>% mutate(lr_pos = inv_logit(mu))
+Case_2_asymm_lr_neg   = extract_hyper_param(Case_2_asymm, 2) %>% mutate(lr_neg = inv_logit(mu))
+Case_2_asymm_inv_temp = extract_hyper_param(Case_2_asymm, 3) %>% mutate(inv_temp = exp(mu))
+
+Case_2_asymm_bias = full_join(
+  Case_2_asymm_lr_pos %>% select(draw, lr_pos),
+  Case_2_asymm_lr_neg %>% select(draw, lr_neg)
+) %>%
+  mutate(bias = lr_pos / (lr_pos + lr_neg))
+} # Parameter dfs
+```
+
+# General Fit Stats
+
+```{r general fit stats case 2}
+fit_summary = summarize_models(list(
+  "Constant LR"   = Case_2_const,
+  "Asymmetric LR" = Case_2_asymm,
+  "True Model"    = Case_2_true
+))
+
+datatable(fit_summary %>% mutate(across(-Metric, round, 3)),
+          caption = "Model Convergence Diagnostics")
+```
+
+# Model Comparison
+
+```{r Fig2c, fig.height=5, fig.width=5}
+{
+Case_2_const_bridge = readRDS(file.path(fit_dir, "Case_2_const_bridge.rds"))
+Case_2_asymm_bridge = readRDS(file.path(fit_dir, "Case_2_asymm_bridge.rds"))
+Case_2_true_bridge  = readRDS(file.path(fit_dir, "Case_2_true_bridge.rds"))
+
+n_decisions   = nrow(Case_2_data)
+random_log_ml = n_decisions * log(0.5)
+
+bf_report_Case_2 = tibble(
+  model  = c("Constant LR", "Asymmetric LR", "True Model", "Random"),
+  log_ml = c(Case_2_const_bridge$logml, Case_2_asymm_bridge$logml,
+             Case_2_true_bridge$logml, random_log_ml)
+) %>%
+  mutate(
+    delta_log_ml = round(log_ml - random_log_ml, 1),
+    log_ml       = round(log_ml, 1)
+  ) %>%
+  arrange(log_ml) %>%
+  mutate(model = factor(model, levels = model))
+} # Bridge sampling
+
+datatable(bf_report_Case_2)
+
+ggplot(bf_report_Case_2 %>% filter(model %in% c("Asymmetric LR", "Constant LR")),
+       aes(y = delta_log_ml, x = model, fill = model)) +
+  geom_col() +
+  labs(y = "Log Marginal Likelihood Relative to Random", x = NULL) +
+  scale_fill_manual(values = c("Asymmetric LR" = model_colors[["Asymmetric LR"]],
+                               "Constant LR"   = model_colors[["Constant LR"]])) +
+  custom_theme
+```
+
+# Parameters {.tabset}
+
+## Table
+
+```{r case 2 parameter table}
+{
+Case_2_const_lr_hdi       = hdi(Case_2_const_lr$lr)
+Case_2_const_inv_temp_hdi = hdi(Case_2_const_inv_temp$inv_temp)
+Case_2_asymm_lr_pos_hdi   = hdi(Case_2_asymm_lr_pos$lr_pos)
+Case_2_asymm_lr_neg_hdi   = hdi(Case_2_asymm_lr_neg$lr_neg)
+Case_2_asymm_inv_temp_hdi = hdi(Case_2_asymm_inv_temp$inv_temp)
+Case_2_asymm_bias_hdi     = hdi(Case_2_asymm_bias$bias)
+
+Case_2_hdi = data.frame(
+  Model     = c("Constant LR", "Constant LR",
+                "Asymmetric LR", "Asymmetric LR", "Asymmetric LR", "Asymmetric LR"),
+  Parameter = c("Learning Rate", "Inv Temp",
+                "LR Positive", "LR Negative", "Inv Temp", "Bias"),
+  Lower     = c(Case_2_const_lr_hdi[1],       Case_2_const_inv_temp_hdi[1],
+                Case_2_asymm_lr_pos_hdi[1],   Case_2_asymm_lr_neg_hdi[1],
+                Case_2_asymm_inv_temp_hdi[1], Case_2_asymm_bias_hdi[1]),
+  Upper     = c(Case_2_const_lr_hdi[2],       Case_2_const_inv_temp_hdi[2],
+                Case_2_asymm_lr_pos_hdi[2],   Case_2_asymm_lr_neg_hdi[2],
+                Case_2_asymm_inv_temp_hdi[2], Case_2_asymm_bias_hdi[2])
+)
+} # HDI table
+
+datatable(Case_2_hdi %>% mutate(across(where(is.numeric), round, 3)), rownames = FALSE)
+```
+
+## Learning Rates
+
+```{r Fig2a, fig.width=8, fig.height=4}
+plot_hdi_double(
+  Case_2_asymm_bias$lr_pos, Case_2_asymm_lr_pos_hdi, "lr_pos",
+  Case_2_asymm_bias$lr_neg, Case_2_asymm_lr_neg_hdi, "lr_neg",
+  x_axis_label = "Learning Rate", xlim = c(0, 1)
+)
+```
+
+## Bias
+
+```{r Fig2b, fig.width=8, fig.height=4}
+plot_hdi(Case_2_asymm_bias$bias, Case_2_asymm_bias_hdi, "bias", xlim = c(0, 1)) +
+  geom_vline(xintercept = 0.5, linetype = 2)
+```
+
+# PPC {.tabset}
+
+## Accuracy
+
+```{r fig2d PPC, fig.width=8, fig.height=4}
+{
+acc_ppc_case_2 = readRDS(file = file.path(RDS_dir, "acc_ppc_case_2.rds"))
+
+PPC2_block_summ = Case_2_data %>%
+  group_by(subject, block) %>%
+  summarise(b1 = mean(b1), b2 = mean(b2)) %>%
+  mutate(b1_better = b1 > b2)
+
+PPC2_data = Case_2_data %>%
+  left_join(PPC2_block_summ %>% select(subject, block, b1_better)) %>%
+  mutate(correct = as.integer(b1_better) == choice)
+
+PPC2_trial_summ = PPC2_data %>%
+  group_by(trial) %>%
+  summarise(accuracy = mean(correct))
+} # PPC data
+
+ggplot(acc_ppc_case_2 %>% filter(model != "True"),
+       aes(x = trial, y = mean, color = model, fill = model)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) +
+  geom_point(data = PPC2_trial_summ, aes(x = trial, y = accuracy),
+             inherit.aes = FALSE, color = "black", size = 2) +
+  custom_theme +
+  scale_color_manual(values = model_colors) +
+  scale_fill_manual(values  = model_colors) +
+  labs(y = "Mean Accuracy", x = "Trial")
+```
+
+## Stay Probability
+
+```{r fig2e PPC, fig.width=8, fig.height=4}
+{
+stay_ppc_case_2 = readRDS(file = file.path(RDS_dir, "stay_ppc_case_2.rds"))
+
+true_stay_p_case_2 = Case_2_data %>%
+  group_by(block) %>%
+  mutate(stay = choice == lag(choice)) %>%
+  ungroup() %>%
+  summarise(stay_p = mean(stay, na.rm = TRUE))
+} # Stay data
+
+ggplot(stay_ppc_case_2 %>% filter(model != "True")) +
+  geom_vline(xintercept = true_stay_p_case_2$stay_p, linetype = 2) +
+  geom_histogram(aes(x = general, fill = model), alpha = 0.5, position = "identity") +
+  custom_theme +
+  scale_fill_manual(values  = model_colors) +
+  scale_color_manual(values = model_colors) +
+  labs(y = "Density", x = "Stay Probability")
+```
+
+## Simulations
+
+```{r Fig2fg, fig.width=5, fig.height=5}
+{
+sim_case_2 = readRDS(file.path(RDS_dir, "sim_case_2.rds")) %>%
+  mutate(model = factor(model, labels = c("Asymmetric LR", "Constant LR", "Diminishing LR"))) %>%
+  filter(model %in% c("Asymmetric LR", "Constant LR"))
+} # Simulation data
+
+ggplot(sim_case_2 %>%
+         select(model, trial, update_pos, update_neg) %>%
+         gather(key = "direction", value = "update", update_pos, update_neg) %>%
+         mutate(direction = factor(direction, levels = c("update_pos", "update_neg"))),
+       aes(x = trial, col = model)) +
+  geom_line(aes(y = abs(update)), linewidth = 1) +
+  scale_color_manual(values = model_colors) +
+  facet_grid(direction ~ .) +
+  labs(x = "Block") +
+  lims(x = c(1, 30)) +
+  custom_theme
+```

@@ -1,0 +1,173 @@
+---
+title: "Case 2b Results Report"
+author: "Boaz Rosenberg"
+date: "`r Sys.Date()`"
+output: 
+    rmdformats::material:
+       self_contained: true
+       thumbnail: false
+       lightbox: true
+       gallery: true
+       fig_width: 6
+       fig_caption: yes
+---
+
+```{r setup, include=FALSE}
+{
+proj_dir = if (dir.exists("1. Data Simulation")) getwd() else normalizePath(file.path(getwd(), "..", ".."))
+
+fig_path = paste0(normalizePath(file.path(proj_dir, "4. Results", "Figures", "Case 2b"), winslash = "/"), "/")
+dir.create(fig_path, recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_knit$set(root.dir = proj_dir)
+knitr::opts_chunk$set(warning = FALSE, echo = FALSE, fig.path = fig_path, dpi = 400)
+
+library(tidyverse)
+library(ggplot2)
+library(DT)
+library(readr)
+library(rstan)
+} # Setups
+
+{
+data_dir = file.path(proj_dir, "1. Data Simulation", "Simulated Data")
+fit_dir  = file.path(proj_dir, "2. Model Fitting", "Fit Models")
+} # Directories
+
+{
+custom_theme = theme_bw(base_size = 14) +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, size = 1),
+    panel.background = element_rect(fill = "white", color = NA),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black")
+  )
+} # Custom Theme
+
+{
+logit = function(p) {
+  p = pmin(pmax(p, 1e-12), 1 - 1e-12)
+  log(p / (1 - p))
+}
+
+inv_logit = function(x) {
+  1 / (1 + exp(-x))
+}
+} # Transformations
+```
+
+```{r load data and fit case 2b, include=FALSE}
+{
+Case_2b_data = read_csv(file.path(data_dir, "Case_2b.csv"))
+fit_2b = readRDS(file.path(fit_dir, "Case_2_asymm_2b.rds"))
+} # Load data and fit
+
+{
+# Extract actual subject parameters
+subj_true = Case_2b_data %>%
+  group_by(subject) %>%
+  summarise(
+    dk   = unique(dk),
+    beta = unique(beta)
+  )
+
+# Extract subject-level posterior draws
+alpha_pos_draws = rstan::extract(fit_2b, pars = "alpha_pos")[[1]]
+alpha_neg_draws = rstan::extract(fit_2b, pars = "alpha_neg")[[1]]
+bias_draws      = rstan::extract(fit_2b, pars = "bias")[[1]]
+
+# Calculate unconstrained means, then transform back
+alpha_pos_est = inv_logit(colMeans(logit(alpha_pos_draws)))
+alpha_neg_est = inv_logit(colMeans(logit(alpha_neg_draws)))
+bias_est      = inv_logit(colMeans(logit(bias_draws)))
+
+# Combined subject summary
+subj_analysis = subj_true %>%
+  mutate(
+    alpha_pos_est = alpha_pos_est,
+    alpha_neg_est = alpha_neg_est,
+    bias_est      = bias_est
+  )
+} # Subject-level parameter estimates
+```
+
+# General Fit Stats
+
+```{r general fit stats}
+summarize_models = function(fit_list, rhat_thresh = 1.01) {
+  imap(fit_list, function(fit, model_name) {
+    summ = summary(fit)$summary
+    rhat_vals = summ[, "Rhat"]
+    ess_vals  = summ[, "n_eff"]
+    sampler = get_sampler_params(fit, inc_warmup = FALSE)
+    n_iter = sum(sapply(sampler, nrow))
+    n_div = sum(sapply(sampler, function(x) sum(x[, "divergent__"])))
+    n_treedepth = sum(sapply(sampler, function(x) {
+      max_td = max(x[, "treedepth__"])
+      sum(x[, "treedepth__"] == max_td)
+    }))
+    tibble(
+      Metric = c("Rhat (max)", "ESS (min)", "ESS (median)", "Divergences", "Divergence rate (%)", "Treedepth hits", "% Rhat > 1.01"),
+      !!model_name := c(
+        max(rhat_vals, na.rm = TRUE),
+        min(ess_vals, na.rm = TRUE),
+        median(ess_vals, na.rm = TRUE),
+        n_div,
+        (n_div / n_iter) * 100,
+        n_treedepth,
+        mean(rhat_vals > rhat_thresh, na.rm = TRUE) * 100
+      )
+    )
+  }) %>%
+    reduce(full_join, by = "Metric")
+}
+
+fit_summary = summarize_models(list("Asymmetric LR" = fit_2b))
+datatable(fit_summary %>% mutate(across(-Metric, round, 3)), caption = "Model Convergence Diagnostics")
+```
+
+# Bias {.tabset}
+
+## Plot
+
+```{r plot case 2b, fig.width=5, fig.height=5}
+ggplot(subj_analysis, aes(x = dk, y = bias_est)) +
+  geom_point(color = "#009E73", size = 2.5) +
+  geom_smooth(method = "lm", color = "#009E73", se = TRUE) +
+  geom_hline(yintercept = 0.5, linetype = 2, color = "grey50") +
+  labs(
+    x = "Decay Parameter (dk)",
+    y = "Estimated Bias"
+  ) +
+  coord_fixed(ratio = (max(subj_analysis$dk) - min(subj_analysis$dk)) / (max(subj_analysis$bias_est) - min(subj_analysis$bias_est))) +
+  custom_theme
+```
+
+## Statistics
+
+```{r stats case 2b}
+test = cor.test(subj_analysis$dk, subj_analysis$bias_est)
+
+cor_stats = tibble(
+  Parameter = "Bias",
+  r         = round(test$estimate, 3),
+  CI_95_low = round(test$conf.int[1], 3),
+  CI_95_high= round(test$conf.int[2], 3),
+  t         = round(test$statistic, 3),
+  df        = test$parameter,
+  p_value   = format.pval(test$p.value, digits = 3, eps = 0.001)
+)
+
+datatable(cor_stats, rownames = FALSE, caption = "Correlation with Decay Parameter (dk)")
+```
+
+# Subject Parameters
+
+```{r table case 2b}
+datatable(
+  subj_analysis %>% select(subject, dk, alpha_pos_est, alpha_neg_est, bias_est) %>% mutate(across(where(is.numeric), round, 4)),
+  rownames = FALSE,
+  caption = "Subject-Level Estimates"
+)
+```

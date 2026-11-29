@@ -1,0 +1,39 @@
+# History and R session data
+.Rhistory
+.RData
+.RDataTmp*
+.Ruserdata
+
+# RStudio project files
+.Rproj.user/
+
+# IDE files
+.idea/
+.vscode/
+
+# Backup directory
+backup/
+
+# Generated Data files
+1. Data Simulation/Simulated Data/*
+!1. Data Simulation/Simulated Data/.gitkeep
+
+# Heavy Model Fits & Stan compiled objects
+2. Model Fitting/Fit Models/*
+!2. Model Fitting/Fit Models/.gitkeep
+2. Model Fitting/Stan Models/*.rds
+2. Model Fitting/Stan Models/*.exe
+
+# Saved simulation & PPC results
+3. PPC/RDS files/*
+!3. PPC/RDS files/.gitkeep
+
+# Generated Figures & Visualizations
+4. Results/Figures/**/*.png
+!4. Results/Figures/**/.gitkeep
+4. Results/Figures/*.png
+!4. Results/Figures/.gitkeep
+
+# Rendered HTML reports
+*.html
+4. Results/*.html

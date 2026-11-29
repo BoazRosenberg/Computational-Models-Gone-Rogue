@@ -1,0 +1,203 @@
+---
+title: "Case 1b Results Report"
+author: "Boaz Rosenberg"
+date: "`r Sys.Date()`"
+output: 
+    rmdformats::material:
+       self_contained: true
+       thumbnail: false
+       lightbox: true
+       gallery: true
+       fig_width: 6
+       fig_caption: yes
+---
+
+```{r setup, include=FALSE}
+{
+proj_dir = if (dir.exists("1. Data Simulation")) getwd() else normalizePath(file.path(getwd(), "..", ".."))
+
+fig_path = paste0(normalizePath(file.path(proj_dir, "4. Results", "Figures", "Case 1b"), winslash = "/"), "/")
+dir.create(fig_path, recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_knit$set(root.dir = proj_dir)
+knitr::opts_chunk$set(warning = FALSE, echo = FALSE, fig.path = fig_path, dpi = 400)
+
+library(tidyverse)
+library(ggplot2)
+library(DT)
+library(readr)
+library(rstan)
+} # Setups
+
+{
+data_dir = file.path(proj_dir, "1. Data Simulation", "Simulated Data")
+fit_dir  = file.path(proj_dir, "2. Model Fitting", "Fit Models")
+} # Directories
+
+{
+custom_theme = theme_bw(base_size = 14) +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, size = 1),
+    panel.background = element_rect(fill = "white", color = NA),
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black")
+  )
+} # Custom Theme
+
+{
+logit = function(p) {
+  p = pmin(pmax(p, 1e-12), 1 - 1e-12)
+  log(p / (1 - p))
+}
+
+inv_logit = function(x) {
+  1 / (1 + exp(-x))
+}
+} # Transformations
+```
+
+```{r load data and fit case 1b, include=FALSE}
+{
+Case_1b_data = read_csv(file.path(data_dir, "Case_1b.csv"))
+fit_1b = readRDS(file.path(fit_dir, "Case_1_const_1b.rds"))
+} # Load data and fit
+
+{
+# Extract actual subject parameters
+subj_true = Case_1b_data %>%
+  group_by(subject) %>%
+  summarise(
+    dk          = unique(dk),
+    beta_change = unique(beta_change)
+  )
+
+# Extract subject-level posterior draws
+alpha_draws = rstan::extract(fit_1b, pars = "alpha")[[1]]
+beta_draws  = rstan::extract(fit_1b, pars = "beta")[[1]]
+
+# Calculate unconstrained means, then transform back
+alpha_est = inv_logit(colMeans(logit(alpha_draws)))
+beta_est  = exp(colMeans(log(beta_draws)))
+
+# Combined subject summary
+subj_analysis = subj_true %>%
+  mutate(
+    alpha_est = alpha_est,
+    beta_est  = beta_est
+  )
+} # Subject-level parameter estimates
+```
+
+# General Fit Stats
+
+```{r general fit stats case 1b}
+summarize_models = function(fit_list, rhat_thresh = 1.01) {
+  imap(fit_list, function(fit, model_name) {
+    summ = summary(fit)$summary
+    rhat_vals = summ[, "Rhat"]
+    ess_vals  = summ[, "n_eff"]
+    sampler = get_sampler_params(fit, inc_warmup = FALSE)
+    n_iter = sum(sapply(sampler, nrow))
+    n_div = sum(sapply(sampler, function(x) sum(x[, "divergent__"])))
+    n_treedepth = sum(sapply(sampler, function(x) {
+      max_td = max(x[, "treedepth__"])
+      sum(x[, "treedepth__"] == max_td)
+    }))
+    tibble(
+      Metric = c("Rhat (max)", "ESS (min)", "ESS (median)", "Divergences", "Divergence rate (%)", "Treedepth hits", "% Rhat > 1.01"),
+      !!model_name := c(
+        max(rhat_vals, na.rm = TRUE),
+        min(ess_vals, na.rm = TRUE),
+        median(ess_vals, na.rm = TRUE),
+        n_div,
+        (n_div / n_iter) * 100,
+        n_treedepth,
+        mean(rhat_vals > rhat_thresh, na.rm = TRUE) * 100
+      )
+    )
+  }) %>%
+    reduce(full_join, by = "Metric")
+}
+
+fit_summary = summarize_models(list("Constant LR" = fit_1b))
+datatable(fit_summary %>% mutate(across(-Metric, round, 3)), caption = "Model Convergence Diagnostics")
+```
+
+# Learning Rate {.tabset}
+
+## Plot
+
+```{r plot alpha case 1b, fig.width=5, fig.height=5}
+ggplot(subj_analysis, aes(x = dk, y = alpha_est)) +
+  geom_point(color = "#2772ab", size = 2.5) +
+  geom_smooth(method = "lm", color = "#2772ab", se = TRUE) +
+  labs(
+    x = "Decay Parameter (dk)",
+    y = "Estimated Learning Rate"
+  ) +
+  coord_fixed(ratio = (max(subj_analysis$dk) - min(subj_analysis$dk)) / (max(subj_analysis$alpha_est) - min(subj_analysis$alpha_est))) +
+  custom_theme
+```
+
+## Statistics
+
+```{r stats alpha case 1b}
+test_a = cor.test(subj_analysis$dk, subj_analysis$alpha_est)
+
+cor_stats_a = tibble(
+  Parameter = "Learning Rate (alpha)",
+  r         = round(test_a$estimate, 3),
+  CI_95_low = round(test_a$conf.int[1], 3),
+  CI_95_high= round(test_a$conf.int[2], 3),
+  t         = round(test_a$statistic, 3),
+  df        = test_a$parameter,
+  p_value   = format.pval(test_a$p.value, digits = 3, eps = 0.001)
+)
+
+datatable(cor_stats_a, rownames = FALSE, caption = "Correlation with Decay Parameter (dk)")
+```
+
+# Inverse Temperature {.tabset}
+
+## Plot
+
+```{r plot beta case 1b, fig.width=5, fig.height=5}
+ggplot(subj_analysis, aes(x = dk, y = beta_est)) +
+  geom_point(color = "#CC79A7", size = 2.5) +
+  geom_smooth(method = "lm", color = "#CC79A7", se = TRUE) +
+  labs(
+    x = "Decay Parameter (dk)",
+    y = "Estimated Inverse Temperature"
+  ) +
+  coord_fixed(ratio = (max(subj_analysis$dk) - min(subj_analysis$dk)) / (max(subj_analysis$beta_est) - min(subj_analysis$beta_est))) +
+  custom_theme
+```
+
+## Statistics
+
+```{r stats beta case 1b}
+test_b = cor.test(subj_analysis$dk, subj_analysis$beta_est)
+
+cor_stats_b = tibble(
+  Parameter = "Inverse Temperature (beta)",
+  r         = round(test_b$estimate, 3),
+  CI_95_low = round(test_b$conf.int[1], 3),
+  CI_95_high= round(test_b$conf.int[2], 3),
+  t         = round(test_b$statistic, 3),
+  df        = test_b$parameter,
+  p_value   = format.pval(test_b$p.value, digits = 3, eps = 0.001)
+)
+
+datatable(cor_stats_b, rownames = FALSE, caption = "Correlation with Decay Parameter (dk)")
+```
+
+# Subject Parameters
+
+```{r table case 1b}
+datatable(
+  subj_analysis %>% select(subject, dk, beta_change, alpha_est, beta_est) %>% mutate(across(where(is.numeric), round, 4)),
+  rownames = FALSE,
+  caption = "Subject-Level Estimates"
+)
+```

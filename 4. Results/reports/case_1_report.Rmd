@@ -1,0 +1,311 @@
+---
+title: "Case 1 Results Report"
+author: "Boaz Rosenberg"
+date: "`r Sys.Date()`"
+output: 
+    rmdformats::material:
+       self_contained: true
+       thumbnail: false
+       lightbox: true
+       gallery: true
+       fig_width: 10
+       fig_caption: yes
+---
+
+```{r setup, include=FALSE}
+{
+proj_dir = if (dir.exists("1. Data Simulation")) getwd() else normalizePath(file.path(getwd(), "..", ".."))
+
+fig_path = paste0(normalizePath(file.path(proj_dir, "4. Results", "Figures", "Case 1"), winslash = "/"), "/")
+dir.create(fig_path, recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_knit$set(root.dir = proj_dir)
+knitr::opts_chunk$set(warning = FALSE, echo = FALSE, fig.path = fig_path, dpi = 400)
+
+library(tidyverse)
+library(ggplot2)
+library(ks)
+library(plotly)
+library(DT)
+library(readr)
+library(rstan)
+library(bayesplot)
+library(tibble)
+library(knitr)
+library(HDInterval)
+library(viridisLite)
+} # Setups
+
+{
+fit_dir  = file.path(proj_dir, "2. Model Fitting", "Fit Models")
+data_dir = file.path(proj_dir, "1. Data Simulation", "Simulated Data")
+RDS_dir  = file.path(proj_dir, "3. PPC", "RDS files")
+} # Directories
+
+{
+custom_theme = theme_bw(base_size = 14) +
+  theme(
+    panel.border       = element_rect(color = "black", fill = NA, size = 1),
+    panel.background   = element_rect(fill = "white", color = NA),
+    panel.grid.minor   = element_blank(),
+    legend.position    = "none",
+    axis.title         = element_text(face = "bold"),
+    axis.text          = element_text(color = "black")
+  )
+} # Custom Theme
+
+{
+param_colors = c(
+  lr        = "#2772ab",
+  lr_pos    = "#7eb4e0",
+  lr_neg    = "#0f446e",
+  inv_temp  = "#CC79A7",
+  inv_temp2 = "#953280",
+  bias      = "#69995D"
+)
+
+model_colors = c(
+  "Constant LR"    = "#D55E00",
+  "Asymmetric LR"  = "#009E73",
+  "Diminishing LR" = "#762A83",
+  "Random"         = "grey70"
+)
+} # Colors
+
+{
+extract_hyper_param = function(fit, index) {
+  mu_samples    = rstan::extract(fit, pars = "mu", permuted = TRUE)[[1]]
+  sigma_samples = rstan::extract(fit, pars = "sigma", permuted = TRUE)[[1]]
+  data.frame(
+    draw  = 1:length(mu_samples[, index]),
+    mu    = mu_samples[, index],
+    sigma = sigma_samples[, index]
+  )
+}
+
+logit = function(p) {
+  if (any(p <= 0 | p >= 1)) warning("p should be in (0,1)")
+  log(p / (1 - p))
+}
+
+inv_logit = function(x) {
+  1 / (1 + exp(-x))
+}
+
+plot_hdi = function(draw_vec, hdi, param_name, xlim = NULL, true_scale = NULL,
+                    plot_hdi = TRUE, gray_bar = NULL) {
+  y_scale = max(density(draw_vec)$y)
+  df = data.frame(x = draw_vec)
+
+  p = ggplot() +
+    geom_density(data = df, aes(x = x), fill = param_colors[param_name], alpha = 0.5, col = NA) +
+    annotate("text", x = mean(draw_vec), y = y_scale / 15, label = "95% HDI") +
+    labs(x = param_name, y = "Density") +
+    custom_theme
+
+  if (plot_hdi) {
+    p = p + geom_errorbarh(aes(xmin = hdi[1], xmax = hdi[2], y = 0),
+                           height = y_scale * 0.05, linewidth = 1)
+  }
+  if (!is.null(true_scale)) {
+    p = p + geom_errorbarh(aes(xmin = true_scale[1], xmax = true_scale[2], y = 0),
+                           height = y_scale * 0.05, linewidth = 1, col = param_colors[param_name])
+  }
+  if (!is.null(xlim)) {
+    p = p + coord_cartesian(xlim = xlim)
+  }
+  if (!is.null(gray_bar)) {
+    p = p + geom_errorbarh(aes(xmin = gray_bar[1], xmax = gray_bar[2], y = 0),
+                           height = 0, linewidth = 1, col = "grey")
+  }
+  return(p)
+}
+
+summarize_models = function(fit_list, rhat_thresh = 1.01) {
+  imap(fit_list, function(fit, model_name) {
+    summ        = summary(fit)$summary
+    rhat_vals   = summ[, "Rhat"]
+    ess_vals    = summ[, "n_eff"]
+    sampler     = get_sampler_params(fit, inc_warmup = FALSE)
+    n_iter      = sum(sapply(sampler, nrow))
+    n_div       = sum(sapply(sampler, function(x) sum(x[, "divergent__"])))
+    n_treedepth = sum(sapply(sampler, function(x) {
+      max_td = max(x[, "treedepth__"])
+      sum(x[, "treedepth__"] == max_td)
+    }))
+    tibble(
+      Metric = c("Rhat (max)", "ESS (min)", "ESS (median)", "Divergences",
+                 "Divergence rate (%)", "Treedepth hits", "% Rhat > 1.01"),
+      !!model_name := c(
+        max(rhat_vals, na.rm = TRUE),
+        min(ess_vals,  na.rm = TRUE),
+        median(ess_vals, na.rm = TRUE),
+        n_div,
+        (n_div / n_iter) * 100,
+        n_treedepth,
+        mean(rhat_vals > rhat_thresh, na.rm = TRUE) * 100
+      )
+    )
+  }) %>%
+    reduce(full_join, by = "Metric")
+}
+} # Helper functions
+
+{
+Case_1_data  = read_csv(file.path(data_dir, "Case_1.csv"))
+Case_1_const = readRDS(file.path(fit_dir, "Case_1_const.rds"))
+Case_1_dim   = readRDS(file.path(fit_dir, "Case_1_dim.rds"))
+Case_1_true  = readRDS(file.path(fit_dir, "Case_1_true.rds"))
+} # Load fits
+
+{
+Case_1_const_lr       = extract_hyper_param(Case_1_const, 1) %>% mutate(lr       = inv_logit(mu))
+Case_1_const_inv_temp = extract_hyper_param(Case_1_const, 2) %>% mutate(inv_temp = exp(mu))
+Case_1_dim_inv_temp   = extract_hyper_param(Case_1_dim,   1) %>% mutate(inv_temp = exp(mu))
+} # Parameter dfs
+```
+
+# General Fit Stats
+
+```{r general fit stats}
+fit_summary = summarize_models(list(
+  "Constant LR"    = Case_1_const,
+  "Diminishing LR" = Case_1_dim,
+  "True Model"     = Case_1_true
+))
+
+datatable(fit_summary %>% mutate(across(-Metric, round, 3)),
+          caption = "Model Convergence Diagnostics")
+```
+
+# Model Comparison
+
+```{r Fig1a, fig.height=5, fig.width=5}
+{
+Case_1_const_bridge = readRDS(file.path(fit_dir, "Case_1_const_bridge.rds"))
+Case_1_dim_bridge   = readRDS(file.path(fit_dir, "Case_1_dim_bridge.rds"))
+Case_1_true_bridge  = readRDS(file.path(fit_dir, "Case_1_true_bridge.rds"))
+
+n_decisions   = nrow(Case_1_data)
+random_log_ml = n_decisions * log(0.5)
+
+bf_report = tibble(
+  model   = c("Constant LR", "Diminishing LR", "True Model", "Random"),
+  log_ml  = c(Case_1_const_bridge$logml, Case_1_dim_bridge$logml,
+              Case_1_true_bridge$logml, random_log_ml)
+) %>%
+  mutate(
+    delta_log_ml = round(log_ml - random_log_ml, 1),
+    log_ml       = round(log_ml, 1)
+  ) %>%
+  arrange(log_ml) %>%
+  mutate(model = factor(model, levels = model))
+} # Bridge sampling
+
+datatable(bf_report)
+
+ggplot(bf_report %>% filter(model %in% c("Diminishing LR", "Constant LR")),
+       aes(y = delta_log_ml, x = model, fill = model)) +
+  geom_col() +
+  labs(y = "Log Marginal Likelihood Relative to Random", x = NULL) +
+  scale_fill_manual(values = model_colors) +
+  custom_theme
+```
+
+# Parameters {.tabset}
+
+## Table
+
+```{r case 1 parameter table}
+{
+Case_1_const_lr_hdi       = hdi(Case_1_const_lr$lr)
+Case_1_const_inv_temp_hdi = hdi(Case_1_const_inv_temp$inv_temp)
+Case_1_dim_inv_temp_hdi   = hdi(Case_1_dim_inv_temp$inv_temp)
+
+Case_1_hdi = data.frame(
+  Model     = c("Constant LR", "Constant LR", "Diminishing LR"),
+  Parameter = c("Learning Rate", "Inv Temp", "Inv Temp"),
+  Lower     = c(Case_1_const_lr_hdi[1],       Case_1_const_inv_temp_hdi[1], Case_1_dim_inv_temp_hdi[1]),
+  Upper     = c(Case_1_const_lr_hdi[2],       Case_1_const_inv_temp_hdi[2], Case_1_dim_inv_temp_hdi[2])
+)
+} # HDI table
+
+datatable(Case_1_hdi %>% mutate(across(where(is.numeric), round, 3)), rownames = FALSE)
+```
+
+## Learning Rate
+
+```{r fig1c, fig.width=8, fig.height=4}
+plot_hdi(Case_1_const_lr$lr, Case_1_const_lr_hdi, "lr",
+         xlim = c(0, 0.2), true_scale = c(1/30, 0.2))
+```
+
+## Inverse Temperature
+
+```{r fig1d, fig.width=8, fig.height=4}
+plot_hdi(Case_1_const_inv_temp$inv_temp, Case_1_const_inv_temp_hdi, "inv_temp",
+         true_scale = c(0.2, 0.2 * 30), xlim = c(0, 40), gray_bar = c(0.5, 1))
+```
+
+## Diminishing Inv Temp
+
+```{r fig1e, fig.width=4, fig.height=4}
+plot_hdi(Case_1_dim_inv_temp$inv_temp, Case_1_dim_inv_temp_hdi, "inv_temp2",
+         xlim = c(0.5, 1))
+```
+
+# PPC {.tabset}
+
+## Accuracy
+
+```{r fig1b PPC1, fig.width=8, fig.height=4}
+{
+acc_ppc_case_1 = readRDS(file = file.path(RDS_dir, "acc_ppc_case_1.rds"))
+
+PPC1_block_summ = Case_1_data %>%
+  group_by(subject, block) %>%
+  summarise(b1 = mean(b1), b2 = mean(b2)) %>%
+  mutate(b1_better = b1 > b2)
+
+PPC1_data = Case_1_data %>%
+  left_join(PPC1_block_summ %>% select(subject, block, b1_better)) %>%
+  mutate(correct = as.integer(b1_better) == choice)
+
+PPC1_trial_summ = PPC1_data %>%
+  group_by(trial) %>%
+  summarise(accuracy = mean(correct))
+} # PPC data
+
+ggplot(acc_ppc_case_1 %>% filter(model != "True"),
+       aes(x = trial, y = mean, color = model, fill = model)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.2, color = NA) +
+  geom_line(linewidth = 1) +
+  geom_point(data = PPC1_trial_summ, aes(x = trial, y = accuracy),
+             inherit.aes = FALSE, color = "black", size = 2) +
+  custom_theme +
+  scale_color_manual(values = model_colors) +
+  scale_fill_manual(values  = model_colors) +
+  labs(y = "Mean Accuracy", x = "Trial")
+```
+
+## Stay Probability
+
+```{r PPC1 stay, fig.width=8, fig.height=4}
+{
+stay_ppc_case_1 = readRDS(file = file.path(RDS_dir, "stay_ppc_case_1.rds"))
+
+true_stay_p_case_1 = Case_1_data %>%
+  group_by(block) %>%
+  mutate(stay = choice == lag(choice)) %>%
+  ungroup() %>%
+  summarise(stay_p = mean(stay, na.rm = TRUE))
+} # Stay data
+
+ggplot(stay_ppc_case_1 %>% filter(model != "True")) +
+  geom_vline(xintercept = true_stay_p_case_1$stay_p, linetype = 2) +
+  geom_histogram(aes(x = general, fill = model), alpha = 0.5, position = "identity") +
+  custom_theme +
+  scale_fill_manual(values  = model_colors) +
+  scale_color_manual(values = model_colors) +
+  labs(y = "Density", x = "Stay Probability")
+```

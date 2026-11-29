@@ -1,0 +1,208 @@
+---
+title: "Case 2 Extras Results Report"
+author: "Boaz Rosenberg"
+date: "`r Sys.Date()`"
+output: 
+    rmdformats::material:
+       self_contained: true
+       thumbnail: false
+       lightbox: true
+       gallery: true
+       fig_width: 10
+       fig_caption: yes
+---
+
+```{r setup, include=FALSE}
+{
+proj_dir = if (dir.exists("1. Data Simulation")) getwd() else normalizePath(file.path(getwd(), "..", ".."))
+
+fig_path = paste0(normalizePath(file.path(proj_dir, "4. Results", "Figures", "Case 2 Extra"), winslash = "/"), "/")
+dir.create(fig_path, recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_knit$set(root.dir = proj_dir)
+knitr::opts_chunk$set(warning = FALSE, echo = FALSE, fig.path = fig_path, dpi = 400)
+
+library(tidyverse)
+library(ggplot2)
+library(DT)
+library(readr)
+library(rstan)
+library(tibble)
+library(knitr)
+} # Setups
+
+{
+fit_dir = file.path(proj_dir, "2. Model Fitting", "Fit Models")
+} # Directories
+
+{
+custom_theme = theme_bw(base_size = 14) +
+  theme(
+    panel.border       = element_rect(color = "black", fill = NA, size = 1),
+    panel.background   = element_rect(fill = "white", color = NA),
+    panel.grid.minor   = element_blank(),
+    legend.position    = "none",
+    axis.title         = element_text(face = "bold"),
+    axis.text          = element_text(color = "black")
+  )
+} # Custom Theme
+
+{
+param_colors = c(
+  bias = "#69995D"
+)
+} # Colors
+
+{
+extract_subject_param = function(fit, param_name) {
+  arr     = rstan::extract(fit, pars = param_name, permuted = FALSE)
+  dim_arr = dim(arr)
+  df = expand.grid(
+    iter    = 1:dim_arr[1],
+    chain   = 1:dim_arr[2],
+    subject = 1:dim_arr[3]
+  )
+  df$value = as.vector(arr)
+  return(df)
+}
+
+summarize_models = function(fit_list, rhat_thresh = 1.01) {
+  imap(fit_list, function(fit, model_name) {
+    summ        = summary(fit)$summary
+    rhat_vals   = summ[, "Rhat"]
+    ess_vals    = summ[, "n_eff"]
+    sampler     = get_sampler_params(fit, inc_warmup = FALSE)
+    n_iter      = sum(sapply(sampler, nrow))
+    n_div       = sum(sapply(sampler, function(x) sum(x[, "divergent__"])))
+    n_treedepth = sum(sapply(sampler, function(x) {
+      max_td = max(x[, "treedepth__"])
+      sum(x[, "treedepth__"] == max_td)
+    }))
+    tibble(
+      Metric = c("Rhat (max)", "ESS (min)", "ESS (median)", "Divergences",
+                 "Divergence rate (%)", "Treedepth hits", "% Rhat > 1.01"),
+      !!model_name := c(
+        max(rhat_vals, na.rm = TRUE),
+        min(ess_vals,  na.rm = TRUE),
+        median(ess_vals, na.rm = TRUE),
+        n_div,
+        (n_div / n_iter) * 100,
+        n_treedepth,
+        mean(rhat_vals > rhat_thresh, na.rm = TRUE) * 100
+      )
+    )
+  }) %>%
+    reduce(full_join, by = "Metric")
+}
+} # Helper functions
+
+{
+Case_2_extra_random         = readRDS(file.path(fit_dir, "Case_2_extra_asymm_random.rds"))
+Case_2_extra_opposing       = readRDS(file.path(fit_dir, "Case_2_extra_asymm_opposing.rds"))
+Case_2_extra_non_H_opposing = readRDS(file.path(fit_dir, "Case_2_extra_asymm_non_H_opposing.rds"))
+
+bias_extra_random         = extract_subject_param(Case_2_extra_random,         "bias")
+bias_extra_opposing       = extract_subject_param(Case_2_extra_opposing,       "bias")
+bias_extra_non_H_opposing = extract_subject_param(Case_2_extra_non_H_opposing, "bias")
+} # Load fits and extract bias
+```
+
+# General Fit Stats
+
+```{r general fit stats extras}
+fit_summary = summarize_models(list(
+  "Random (H)"       = Case_2_extra_random,
+  "Opposing (H)"     = Case_2_extra_opposing,
+  "Opposing (non-H)" = Case_2_extra_non_H_opposing
+))
+
+datatable(fit_summary %>% mutate(across(-Metric, round, 3)),
+          caption = "Model Convergence Diagnostics")
+```
+
+# Random {.tabset}
+
+Each bandit's reward probability is independently sampled from a uniform distribution over [0.1, 0.9].
+
+## Bias Posteriors
+
+```{r extra random subject posteriors, fig.width=8, fig.height=4}
+ggplot(bias_extra_random, aes(x = value, group = subject)) +
+  geom_density(alpha = 0.2, col = NA, fill = param_colors["bias"]) +
+  labs(x = "Bias parameter", y = "Density") +
+  custom_theme
+```
+
+## Chains
+
+```{r extra random chains, fig.width=8, fig.height=6}
+chosen_subjects = 1:9
+
+ggplot(bias_extra_random %>% filter(subject %in% chosen_subjects),
+       aes(x = iter, y = value, col = factor(chain))) +
+  geom_line(aes(group = interaction(subject, chain)), linewidth = 0.4, alpha = 0.5) +
+  facet_wrap(~subject) +
+  scale_y_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1)) +
+  labs(x = "Iteration", y = "Bias", colour = "Chain",
+       title = "MCMC Chains for selected subjects") +
+  theme(legend.position = "none") +
+  custom_theme
+```
+
+# Opposing {.tabset}
+
+One bandit's reward probability is sampled from a uniform distribution; the second is its complement: $p_2 = 1 - p_1$.
+
+## Bias Posteriors
+
+```{r extra opposing, fig.width=8, fig.height=4}
+ggplot(bias_extra_opposing, aes(x = value, group = subject)) +
+  geom_density(alpha = 0.2, col = NA, fill = param_colors["bias"]) +
+  labs(x = "Bias parameter", y = "Density") +
+  custom_theme
+```
+
+## Chains
+
+```{r extra opposing chains, fig.width=8, fig.height=6}
+chosen_subjects = 1:9
+
+ggplot(bias_extra_opposing %>% filter(subject %in% chosen_subjects),
+       aes(x = iter, y = value, col = factor(chain))) +
+  geom_line(aes(group = interaction(subject, chain)), linewidth = 0.4, alpha = 0.5) +
+  facet_wrap(~subject) +
+  scale_y_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1)) +
+  labs(x = "Iteration", y = "Bias", colour = "Chain",
+       title = "MCMC Chains for selected subjects") +
+  theme(legend.position = "none") +
+  custom_theme
+```
+
+# Non-Hierarchical {.tabset}
+
+Opposing reward probabilities estimated without group-level pooling (subject parameters are independent).
+
+## Bias Posteriors
+
+```{r extra opposing non H, fig.width=8, fig.height=4}
+ggplot(bias_extra_non_H_opposing, aes(x = value, group = subject)) +
+  geom_density(alpha = 0.2, col = NA, fill = param_colors["bias"]) +
+  labs(x = "Bias parameter", y = "Density") +
+  custom_theme
+```
+
+## Chains
+
+```{r extra opposing non H chains, fig.width=8, fig.height=6}
+chosen_subjects = 1:9
+
+ggplot(bias_extra_non_H_opposing %>% filter(subject %in% chosen_subjects),
+       aes(x = iter, y = value, col = factor(chain))) +
+  geom_line(aes(group = interaction(subject, chain)), linewidth = 0.4, alpha = 0.5) +
+  facet_wrap(~subject) +
+  scale_y_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1)) +
+  labs(x = "Iteration", y = "Bias", colour = "Chain",
+       title = "MCMC chains for selected subjects") +
+  theme(legend.position = "none") +
+  custom_theme
+```
